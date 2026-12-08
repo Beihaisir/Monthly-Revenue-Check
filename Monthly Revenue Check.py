@@ -71,6 +71,8 @@ COL_DIFF_MT_WAIMAI = "当日美团外卖到账差异"
 COL_DIFF_MT_TUANGOU = "当日美团团购到账差异"
 COL_DIFF_DOUYIN = "当日抖音团购到账差异"
 COL_DIFF_TAOBAO = "当日淘宝闪购到账差异"
+COL_JD = "当日京东到账"
+COL_DIFF_JD = "当日京东外卖到账差异"
 
 RESULT_COLUMNS = [
     COL_DAILY_TOTAL,
@@ -86,6 +88,8 @@ RESULT_COLUMNS = [
     COL_DIFF_MT_TUANGOU,
     COL_DIFF_DOUYIN,
     COL_DIFF_TAOBAO,
+    COL_JD,
+    COL_DIFF_JD,
 ]
 
 DAILY_MERGE_COLUMNS = [
@@ -101,15 +105,18 @@ DAILY_MERGE_COLUMNS = [
     COL_DIFF_MT_TUANGOU,
     COL_DIFF_DOUYIN,
     COL_DIFF_TAOBAO,
+    COL_JD,
+    COL_DIFF_JD,
 ]
 
-YIBAO_PAYMENT_NAMES = {"微信支付", "微信支付(扫)", "支付宝(扫)", "支付宝支付"}
+YIBAO_PAYMENT_NAMES = {"微信支付", "微信支付(扫)", "支付宝(扫)", "支付宝支付", "东方资产-挂账", "富德生命-挂账"}
 
 DIFF_PAYMENT_NAMES = {
     COL_DIFF_MT_WAIMAI: "美团外卖",
     COL_DIFF_MT_TUANGOU: "美团团购",
     COL_DIFF_DOUYIN: "抖音团购",
     COL_DIFF_TAOBAO: "淘宝闪购",
+    COL_DIFF_JD: "京东外卖",
 }
 
 BILL_CONFIGS = {
@@ -132,6 +139,11 @@ BILL_CONFIGS = {
         "display_name": "淘宝闪购",
         "date_header": "账单日期",
         "amount_header": "结算金额",
+    },
+    "jd": {
+        "display_name": "京东外卖",
+        "date_header": "账期时间",
+        "amount_header": "付款金额(元)",
     },
 }
 
@@ -517,6 +529,41 @@ def read_bill_daily_map(uploaded_file, config: Dict[str, str], preferred_sheet: 
 
 
 
+def read_bill_daily_map_multi(uploaded_files, config: Dict[str, str], preferred_sheets: Optional[Dict[int, str]] = None) -> Dict[date, Decimal]:
+    """多文件归集：对每个文件调 read_bill_daily_map，按日期 sum merge。"""
+    if not uploaded_files:
+        return {}
+    # 兼容单文件（非list）
+    if not isinstance(uploaded_files, (list, tuple)):
+        uploaded_files = [uploaded_files]
+    merged: Dict[date, Decimal] = defaultdict(lambda: Decimal("0"))
+    preferred_sheets = preferred_sheets or {}
+    for idx, f in enumerate(uploaded_files):
+        if f is None:
+            continue
+        sheet_sel = preferred_sheets.get(idx)
+        partial = read_bill_daily_map(f, config, preferred_sheet=sheet_sel)
+        for d, v in partial.items():
+            merged[d] += v
+    return dict(merged)
+
+
+def read_yibao_daily_map_multi(uploaded_files) -> Dict[date, Decimal]:
+    """易宝多文件归集：对每个文件调 read_yibao_daily_map，按记账日期 sum merge。"""
+    if not uploaded_files:
+        return {}
+    if not isinstance(uploaded_files, (list, tuple)):
+        uploaded_files = [uploaded_files]
+    merged: Dict[date, Decimal] = defaultdict(lambda: Decimal("0"))
+    for f in uploaded_files:
+        if f is None:
+            continue
+        partial = read_yibao_daily_map(f)
+        for d, v in partial.items():
+            merged[d] += v
+    return dict(merged)
+
+
 def read_yibao_daily_map(uploaded_file) -> Dict[date, Decimal]:
     """易宝账单：当日易宝到账(含手续费) = 收单收入(元) + 当日手续费(元) - 退款支出(元)。"""
     sheets = read_table_all_sheets(uploaded_file)
@@ -591,6 +638,7 @@ def build_result_values(
         mt_tuangou_in = bill_daily_maps["meituan_tuangou"].get(d, Decimal("0"))
         douyin_in = bill_daily_maps["douyin"].get(d, Decimal("0"))
         taobao_in = bill_daily_maps["taobao"].get(d, Decimal("0"))
+        jd_in = bill_daily_maps.get("jd", {}).get(d, Decimal("0"))
 
         row_values[start_idx][COL_DAILY_TOTAL] = daily_total.get(d, Decimal("0"))
         yibao_stat = yibao_daily.get(d, Decimal("0"))
@@ -600,17 +648,20 @@ def build_result_values(
         row_values[start_idx][COL_MT_TUANGOU] = mt_tuangou_in
         row_values[start_idx][COL_DOUYIN] = douyin_in
         row_values[start_idx][COL_TAOBAO] = taobao_in
+        row_values[start_idx][COL_JD] = jd_in
 
         mt_waimai_main = payment_amount_by_date.get((d, DIFF_PAYMENT_NAMES[COL_DIFF_MT_WAIMAI]), Decimal("0"))
         mt_tuangou_main = payment_amount_by_date.get((d, DIFF_PAYMENT_NAMES[COL_DIFF_MT_TUANGOU]), Decimal("0"))
         douyin_main = payment_amount_by_date.get((d, DIFF_PAYMENT_NAMES[COL_DIFF_DOUYIN]), Decimal("0"))
         taobao_main = payment_amount_by_date.get((d, DIFF_PAYMENT_NAMES[COL_DIFF_TAOBAO]), Decimal("0"))
+        jd_main = payment_amount_by_date.get((d, DIFF_PAYMENT_NAMES[COL_DIFF_JD]), Decimal("0"))
 
         row_values[start_idx][COL_DIFF_YIBAO] = yibao_stat - yibao_received
         row_values[start_idx][COL_DIFF_MT_WAIMAI] = mt_waimai_main - mt_waimai_in
         row_values[start_idx][COL_DIFF_MT_TUANGOU] = mt_tuangou_main - mt_tuangou_in
         row_values[start_idx][COL_DIFF_DOUYIN] = douyin_main - douyin_in
         row_values[start_idx][COL_DIFF_TAOBAO] = taobao_main - taobao_in
+        row_values[start_idx][COL_DIFF_JD] = jd_main - jd_in
 
     summary = {
         "date_count": len({item["date"] for item in rows}),
@@ -733,7 +784,9 @@ def process_files(
     douyin_file,
     taobao_file,
     yibao_file,
+    jd_file=None,
     sheet_selections: Optional[Dict[str, str]] = None,
+    multi_sheet_selections: Optional[Dict[str, Dict[int, str]]] = None,
 ) -> Tuple[bytes, Dict[str, Any]]:
     # 主表
     main_sheets = read_table_all_sheets(main_file)
@@ -758,24 +811,24 @@ def process_files(
     # 外部账单均为可选：未上传时使用空映射，对应到账金额按 0.00 计算。
     sheet_selections = sheet_selections or {}
     
+    multi_sheet_selections = multi_sheet_selections or {}
     bill_daily_maps = {
-        "meituan_waimai": (
-            read_bill_daily_map(meituan_waimai_file, BILL_CONFIGS["meituan_waimai"], sheet_selections.get("meituan_waimai"))
-            if meituan_waimai_file is not None else {}
-        ),
-        "meituan_tuangou": (
-            read_bill_daily_map(meituan_tuangou_file, BILL_CONFIGS["meituan_tuangou"], sheet_selections.get("meituan_tuangou"))
-            if meituan_tuangou_file is not None else {}
-        ),
-        "douyin": (
-            read_bill_daily_map(douyin_file, BILL_CONFIGS["douyin"], sheet_selections.get("douyin"))
-            if douyin_file is not None else {}
-        ),
-        "taobao": (
-            read_bill_daily_map(taobao_file, BILL_CONFIGS["taobao"], sheet_selections.get("taobao"))
-            if taobao_file is not None else {}
-        ),
-        "yibao": read_yibao_daily_map(yibao_file) if yibao_file is not None else {},
+        "meituan_waimai": read_bill_daily_map_multi(
+            meituan_waimai_file, BILL_CONFIGS["meituan_waimai"],
+            multi_sheet_selections.get("meituan_waimai")),
+        "meituan_tuangou": read_bill_daily_map_multi(
+            meituan_tuangou_file, BILL_CONFIGS["meituan_tuangou"],
+            multi_sheet_selections.get("meituan_tuangou")),
+        "douyin": read_bill_daily_map_multi(
+            douyin_file, BILL_CONFIGS["douyin"],
+            multi_sheet_selections.get("douyin")),
+        "taobao": read_bill_daily_map_multi(
+            taobao_file, BILL_CONFIGS["taobao"],
+            multi_sheet_selections.get("taobao")),
+        "jd": read_bill_daily_map_multi(
+            jd_file, BILL_CONFIGS["jd"],
+            multi_sheet_selections.get("jd")),
+        "yibao": read_yibao_daily_map_multi(yibao_file),
     }
 
     row_values, date_blocks, summary = build_result_values(rows, bill_daily_maps)
@@ -818,56 +871,69 @@ def render_app() -> None:
 - 主表自动识别字段：`日期`、`支付方式名称`、`金额`。
 - `当日金额合计`：按日期汇总所有支付方式金额，同一天合并显示一次。
 - `各类支付累和`：按支付方式名称，从最早日期自然累计到当前日期，每行显示。
-- `当日易宝支付统计`：`微信支付 + 微信支付(扫) + 支付宝(扫) + 支付宝支付`。
+- `当日易宝支付统计`：`微信支付 + 微信支付(扫) + 支付宝(扫) + 支付宝支付 + 东方资产-挂账 + 富德生命-挂账`。
 - 美团外卖：按 `账单日期` 匹配，取 `账单金额`。
 - 美团团购：按 `日期` 匹配，取 `商家应得`。
 - 抖音团购：按 `核销日期` 匹配，取 `商家应得`。
 - 淘宝闪购：按 `账单日期` 匹配，取 `结算金额`，同一天多行全部合计，负数正常参与。
 - 易宝账单：按 `记账日期` 匹配，`当日易宝到账(含手续费) = 收单收入(元) + 当日手续费(元) - 退款支出(元)`；手续费按 `记账日期` 当日合计。
+- 京东外卖：按 `账期时间` 匹配，取 `付款金额(元)`，T+1结算。
+- 所有外部账单支持多文件上传（同一平台换账号场景），按日期自动归集求和。
 - 外部账单未上传或某天无数据时，对应到账金额按 `0.00` 计算。
 - `当日易宝支付到账差异 = 当日易宝支付统计 - 当日易宝到账(含手续费)`；其他差异 = 主表对应支付方式当日金额 - 外部到账金额。
             """
         )
 
     col1, col2 = st.columns(2)
-    # ... 后续代码不变 ...
     with col1:
         main_file = st.file_uploader("1. 上传主表：支付方式销售报表（必传）", type=["csv", "xls", "xlsx"], key="main")
-        meituan_waimai_file = st.file_uploader("2. 上传美团外卖账单（可选）", type=["csv", "xls", "xlsx"], key="mt_waimai")
-        meituan_tuangou_file = st.file_uploader("3. 上传美团团购账单（可选）", type=["csv", "xls", "xlsx"], key="mt_tuangou")
+        meituan_waimai_file = st.file_uploader("2. 上传美团外卖账单（可选·支持多文件）", type=["csv", "xls", "xlsx"], key="mt_waimai", accept_multiple_files=True)
+        meituan_tuangou_file = st.file_uploader("3. 上传美团团购账单（可选·支持多文件）", type=["csv", "xls", "xlsx"], key="mt_tuangou", accept_multiple_files=True)
+        jd_file = st.file_uploader("4. 上传京东外卖账单（可选·支持多文件）", type=["csv", "xls", "xlsx"], key="jd", accept_multiple_files=True)
     with col2:
-        douyin_file = st.file_uploader("4. 上传抖音团购账单（可选）", type=["csv", "xls", "xlsx"], key="douyin")
-        taobao_file = st.file_uploader("5. 上传淘宝闪购账单（可选）", type=["csv", "xls", "xlsx"], key="taobao")
-        yibao_file = st.file_uploader("6. 上传易宝账单（可选）", type=["csv", "xls", "xlsx"], key="yibao")
+        douyin_file = st.file_uploader("5. 上传抖音团购账单（可选·支持多文件）", type=["csv", "xls", "xlsx"], key="douyin", accept_multiple_files=True)
+        taobao_file = st.file_uploader("6. 上传淘宝闪购账单（可选·支持多文件）", type=["csv", "xls", "xlsx"], key="taobao", accept_multiple_files=True)
+        yibao_file = st.file_uploader("7. 上传易宝账单（可选·支持多文件）", type=["csv", "xls", "xlsx"], key="yibao", accept_multiple_files=True)
 
-    # ===== 多Sheet选择器 =====
-    # 检测每个上传的文件是否有多个匹配的工作表，如果有则让用户选择
+    # ===== 多Sheet选择器（兼容多文件）=====
     sheet_selections: Dict[str, str] = {}
-    
-    # 需要检测的文件配置
+    multi_sheet_selections: Dict[str, Dict[int, str]] = {}
+
     bill_files = {
         "meituan_waimai": ("美团外卖账单", meituan_waimai_file),
         "meituan_tuangou": ("美团团购账单", meituan_tuangou_file),
         "douyin": ("抖音团购账单", douyin_file),
         "taobao": ("淘宝闪购账单", taobao_file),
+        "jd": ("京东外卖账单", jd_file),
     }
-    
-    for bill_key, (display_name, uploaded_file) in bill_files.items():
-        if uploaded_file is not None:
-            matches = find_matching_sheets(uploaded_file, BILL_CONFIGS[bill_key])
+
+    for bill_key, (display_name, uploaded_files) in bill_files.items():
+        if not uploaded_files:
+            continue
+        if not isinstance(uploaded_files, (list, tuple)):
+            uploaded_files = [uploaded_files]
+        file_sheets: Dict[int, str] = {}
+        for idx, uf in enumerate(uploaded_files):
+            if uf is None:
+                continue
+            matches = find_matching_sheets(uf, BILL_CONFIGS[bill_key])
+            fname = getattr(uf, 'name', f'文件{idx+1}')
             if len(matches) > 1:
                 sheet_names = [m[0] for m in matches]
                 selected = st.selectbox(
-                    f"【{display_name}】检测到多个匹配的工作表，请选择：",
+                    f"【{display_name}·{fname}】检测到多个匹配的工作表，请选择：",
                     options=sheet_names,
-                    key=f"sheet_select_{bill_key}",
+                    key=f"sheet_select_{bill_key}_{idx}",
                 )
-                sheet_selections[bill_key] = selected
-                st.info(f"已选择「{display_name}」使用工作表：{selected}")
+                file_sheets[idx] = selected
             elif len(matches) == 1:
-                sheet_selections[bill_key] = matches[0][0]
+                file_sheets[idx] = matches[0][0]
             else:
-                st.warning(f"【{display_name}】未找到包含所需字段的工作表，将按 0.00 处理。")
+                st.warning(f"【{display_name}·{fname}】未找到包含所需字段的工作表，将按 0.00 处理。")
+        if file_sheets:
+            multi_sheet_selections[bill_key] = file_sheets
+            if len(uploaded_files) == 1 and 0 in file_sheets:
+                sheet_selections[bill_key] = file_sheets[0]
 
     if main_file is None:
         st.info("请先上传主表。其他账单表可不上传；未上传的账单，对应到账金额会按 0.00 处理。")
@@ -878,6 +944,7 @@ def render_app() -> None:
         "美团团购账单": meituan_tuangou_file,
         "抖音团购账单": douyin_file,
         "淘宝闪购账单": taobao_file,
+        "京东外卖账单": jd_file,
         "易宝账单": yibao_file,
     }
     missing_optional = [name for name, file in optional_files.items() if file is None]
@@ -896,7 +963,9 @@ def render_app() -> None:
                     douyin_file,
                     taobao_file,
                     yibao_file,
+                    jd_file=jd_file,
                     sheet_selections=sheet_selections,
+                    multi_sheet_selections=multi_sheet_selections,
                 )
 
             st.success("处理完成，可以下载结果文件。")
