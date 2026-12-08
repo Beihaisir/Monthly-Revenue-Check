@@ -127,12 +127,12 @@ BILL_CONFIGS = {
     },
     "meituan_tuangou": {
         "display_name": "美团团购",
-        "date_header": "日期",
+        "date_header": "消费时间",
         "amount_header": "商家应得",
     },
     "douyin": {
         "display_name": "抖音团购",
-        "date_header": "核销日期",        # ← 修正：原来是"结束日期"
+        "date_header": "核销时间",        # ← 修正：原来是"结束日期"
         "amount_header": "商家应得",      # ← 修正：原来是"已结算金额"
     },
     "taobao": {
@@ -542,7 +542,11 @@ def read_bill_daily_map_multi(uploaded_files, config: Dict[str, str], preferred_
         if f is None:
             continue
         sheet_sel = preferred_sheets.get(idx)
-        partial = read_bill_daily_map(f, config, preferred_sheet=sheet_sel)
+        try:
+            partial = read_bill_daily_map(f, config, preferred_sheet=sheet_sel)
+        except (ValueError, KeyError):
+            # 文件不含所需表头，跳过（可能是重复导出或不同格式）
+            continue
         for d, v in partial.items():
             merged[d] += v
     return dict(merged)
@@ -558,7 +562,10 @@ def read_yibao_daily_map_multi(uploaded_files) -> Dict[date, Decimal]:
     for f in uploaded_files:
         if f is None:
             continue
-        partial = read_yibao_daily_map(f)
+        try:
+            partial = read_yibao_daily_map(f)
+        except (ValueError, KeyError):
+            continue
         for d, v in partial.items():
             merged[d] += v
     return dict(merged)
