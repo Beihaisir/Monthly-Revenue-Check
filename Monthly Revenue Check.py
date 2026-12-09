@@ -977,6 +977,57 @@ def create_output_workbook(
     for offset, (_label, _source, kind) in enumerate(RESULT_LAYOUT):
         ws.column_dimensions[get_column_letter(result_start_col + offset)].width = RESULT_WIDTH_BY_KIND.get(kind, 12)
 
+    # 汇总行：各金额列求和（“各类支付累和”为逐行累计，不参与合计）。
+    total_row = last_out_row + 1
+    label_col = date_col_idx or 1
+    ws.cell(row=total_row, column=label_col, value="合计")
+    for col in range(1, last_result_col + 1):
+        cell = ws.cell(row=total_row, column=col)
+        cell.fill = PatternFill("solid", fgColor="4472C4")
+        cell.font = Font(bold=True, color="FFFFFF", size=10, name="微软雅黑")
+        cell.border = border
+        cell.alignment = center
+
+    def _sum_column(col: int) -> Decimal:
+        total = Decimal("0")
+        for row in range(2, last_out_row + 1):
+            value = ws.cell(row=row, column=col).value
+            if value is None or isinstance(value, bool):
+                continue
+            if isinstance(value, (int, float)):
+                total += Decimal(str(value))
+                continue
+            try:
+                total += Decimal(str(value).replace(",", "").strip())
+            except (InvalidOperation, ValueError):
+                continue
+        return total
+    for col_idx in range(original_col_count):
+        header_text = normalize_text(main_df.iat[header_row, col_idx])
+        if header_text in ("金额", "订单数"):
+            ws.cell(row=total_row, column=col_idx + 1, value=to_number(_sum_column(col_idx + 1)))
+
+    for offset, (_label, _source, kind) in enumerate(RESULT_LAYOUT):
+        col = result_start_col + offset
+        if kind in ("cumulative", "reason"):
+            continue
+        ws.cell(row=total_row, column=col, value=to_number(_sum_column(col)))
+
+    for col_idx in range(1, original_col_count + 1):
+        header_text = normalize_text(main_df.iat[header_row, col_idx - 1])
+        if header_text in ("金额", "订单数"):
+            ws.cell(row=total_row, column=col_idx).number_format = "#,##0.00" if header_text == "金额" else "0"
+    for offset, (_label, _source, kind) in enumerate(RESULT_LAYOUT):
+        col = result_start_col + offset
+        cell = ws.cell(row=total_row, column=col)
+        if kind == "reason":
+            cell.alignment = left_align
+        elif kind == "diff":
+            cell.number_format = diff_fmt
+        elif kind != "cumulative":
+            cell.number_format = "#,##0.00"
+    ws.row_dimensions[total_row].height = 24
+
     ws.freeze_panes = "D2"
 
     output = io.BytesIO()
