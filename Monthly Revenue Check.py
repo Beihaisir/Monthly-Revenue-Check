@@ -369,6 +369,7 @@ def find_matching_sheets(uploaded_file, config: Dict[str, str]) -> List[Tuple[st
 
 def remove_existing_result_columns(df: pd.DataFrame, header_row: int) -> Tuple[pd.DataFrame, List[int]]:
     targets = {normalize_header(name) for name in RESULT_COLUMNS}
+    targets |= {normalize_header(name) for name in RESULT_HEADER_LABELS}
     keep_cols: List[int] = []
     removed_cols: List[int] = []
 
@@ -729,6 +730,94 @@ def apply_basic_styles(ws, header_excel_row: int, last_data_excel_row: int, resu
     ws.freeze_panes = ws.cell(row=header_excel_row + 1, column=1)
 
 
+DIFF_ALERT_THRESHOLD = Decimal("3")
+
+# 输出布局：按平台分组，每组 = 应到 / 差异 / 差异原因。
+RESULT_LAYOUT = [
+    ("当日金额合计", COL_DAILY_TOTAL, "total"),
+    ("各类支付累和", COL_CUMULATIVE, "cumulative"),
+    ("易宝支付统计", COL_YIBAO, "stat"),
+    ("易宝应到", COL_YIBAO_RECEIVED, "arrival"),
+    ("易宝差异", COL_DIFF_YIBAO, "diff"),
+    ("易宝差异原因", COL_DIFF_YIBAO, "reason"),
+    ("美团外卖应到", COL_MT_WAIMAI, "arrival"),
+    ("美团外卖差异", COL_DIFF_MT_WAIMAI, "diff"),
+    ("美团外卖差异原因", COL_DIFF_MT_WAIMAI, "reason"),
+    ("美团团购应到", COL_MT_TUANGOU, "arrival"),
+    ("美团团购差异", COL_DIFF_MT_TUANGOU, "diff"),
+    ("美团团购差异原因", COL_DIFF_MT_TUANGOU, "reason"),
+    ("抖音应到", COL_DOUYIN, "arrival"),
+    ("抖音差异", COL_DIFF_DOUYIN, "diff"),
+    ("抖音差异原因", COL_DIFF_DOUYIN, "reason"),
+    ("淘宝闪购应到", COL_TAOBAO, "arrival"),
+    ("淘宝闪购差异", COL_DIFF_TAOBAO, "diff"),
+    ("淘宝闪购差异原因", COL_DIFF_TAOBAO, "reason"),
+    ("京东应到", COL_JD, "arrival"),
+    ("京东差异", COL_DIFF_JD, "diff"),
+    ("京东差异原因", COL_DIFF_JD, "reason"),
+]
+
+RESULT_HEADER_LABELS = [label for label, _source, _kind in RESULT_LAYOUT]
+
+DIFF_REASON_PLATFORM = {
+    COL_DIFF_YIBAO: "yibao",
+    COL_DIFF_MT_WAIMAI: "mt_wm",
+    COL_DIFF_MT_TUANGOU: "mt_tg",
+    COL_DIFF_DOUYIN: "douyin",
+    COL_DIFF_TAOBAO: "taobao",
+    COL_DIFF_JD: "jd",
+}
+
+ORIGINAL_WIDTH_HINTS = {
+    "门店代码": 9,
+    "门店名称": 20,
+    "日期": 11,
+    "支付方式": 7,
+    "支付方式名称": 14,
+    "金额": 9,
+    "订单数": 7,
+}
+
+RESULT_WIDTH_BY_KIND = {
+    "total": 11,
+    "cumulative": 11,
+    "stat": 11,
+    "arrival": 11,
+    "diff": 10,
+    "reason": 18,
+}
+
+
+def get_diff_reason(diff_value: Any, platform: str) -> str:
+    """差异原因。差异 = POS 金额 - 当日应到金额。
+
+    正数 = POS 多记（团购多为未核销券）；负数 = POS 少记（外卖多为订单未在 POS 记账）。
+    绝对值小于 DIFF_ALERT_THRESHOLD 视为正常扣费波动，不写原因。
+    """
+    if diff_value is None:
+        return ""
+    try:
+        value = Decimal(str(diff_value))
+    except (InvalidOperation, ValueError, TypeError):
+        return ""
+    if value == 0 or abs(value) < DIFF_ALERT_THRESHOLD:
+        return ""
+
+    if platform == "yibao":
+        return "非本店订单" if value < 0 else "挂账未到账"
+    if platform == "mt_wm":
+        return "订单未在POS记账" if value < 0 else "抽成+配送费"
+    if platform == "mt_tg":
+        return "未核销团购券" if value > 0 else "订单未在POS记账"
+    if platform == "douyin":
+        return "未核销团购券" if value > 0 else "订单未在POS记账"
+    if platform == "taobao":
+        return "订单未在POS记账" if value < 0 else "抽成"
+    if platform == "jd":
+        return "订单未在POS记账" if value < 0 else "手续费"
+    return ""
+
+
 def create_output_workbook(
     main_df: pd.DataFrame,
     header_row: int,
@@ -741,42 +830,154 @@ def create_output_workbook(
     ws.title = "处理结果"
 
     original_col_count = len(main_df.columns)
-    result_col_map = {name: original_col_count + idx + 1 for idx, name in enumerate(RESULT_COLUMNS)}  # 1-based
+    result_start_col = original_col_count + 1
+    last_result_col = result_start_col + len(RESULT_LAYOUT) - 1
 
-    # 写原表：从第 1 行写到数据最后一行，保留标题行、导出信息行、原始表头和原始数据。
-    for row_idx in range(0, last_data_row + 1):
+    # 表头：原始列 + 分组结果列（应到 / 差异 / 差异原因）。
+    for col_idx in range(original_col_count):
+        ws.cell(row=1, column=col_idx + 1, value=clean_cell_value(main_df.iat[header_row, col_idx]))
+    for offset, (label, _source, _kind) in enumerate(RESULT_LAYOUT):
+        ws.cell(row=1, column=result_start_col + offset, value=label)
+
+    # 数据行顺序沿用主表当前顺序（日期降序）。
+    data_row_indices: List[int] = []
+    for _d, start_idx, end_idx in date_blocks:
+        data_row_indices.extend(range(start_idx, end_idx + 1))
+
+    out_row_of: Dict[int, int] = {}
+    for pos, df_idx in enumerate(data_row_indices):
+        out_row = 2 + pos
+        out_row_of[df_idx] = out_row
         for col_idx in range(original_col_count):
-            ws.cell(row=row_idx + 1, column=col_idx + 1, value=clean_cell_value(main_df.iat[row_idx, col_idx]))
+            ws.cell(row=out_row, column=col_idx + 1, value=clean_cell_value(main_df.iat[df_idx, col_idx]))
 
-    # 写新增表头。
-    header_excel_row = header_row + 1
-    for name, col_idx in result_col_map.items():
-        ws.cell(row=header_excel_row, column=col_idx, value=name)
+        values = row_values.get(df_idx, {})
+        for offset, (_label, source, kind) in enumerate(RESULT_LAYOUT):
+            col = result_start_col + offset
+            if kind == "reason":
+                if source in values:
+                    ws.cell(row=out_row, column=col, value=get_diff_reason(values.get(source), DIFF_REASON_PLATFORM.get(source, "")))
+                continue
+            if source in values:
+                ws.cell(row=out_row, column=col, value=to_number(values[source]))
 
-    # 写新增数据。
-    for row_idx, value_map in row_values.items():
-        excel_row = row_idx + 1
-        for name, value in value_map.items():
-            ws.cell(row=excel_row, column=result_col_map[name], value=to_number(value))
+    last_out_row = 1 + len(data_row_indices)
 
-    # 合并“当日xxx”和“差异”列。各类支付累和不合并。
-    for _, start_idx, end_idx in date_blocks:
-        start_excel_row = start_idx + 1
-        end_excel_row = end_idx + 1
-        if end_excel_row <= start_excel_row:
+    green = PatternFill("solid", fgColor="00B050")
+    red = PatternFill("solid", fgColor="FF0000")
+    header_fill = PatternFill("solid", fgColor="4472C4")
+    header_font = Font(bold=True, color="FFFFFF", size=10, name="微软雅黑")
+    body_font = Font(size=10, name="微软雅黑")
+    white_font = Font(size=10, name="微软雅黑", color="FFFFFF", bold=True)
+    thin = Side(style="thin", color="000000")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    center = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    left_align = Alignment(horizontal="left", vertical="center", wrap_text=True)
+    diff_fmt = "+#,##0.00;-#,##0.00;0.00"
+
+    # 日期列位置（用于合并与着色）。
+    date_col_idx: Optional[int] = None
+    for col_idx in range(original_col_count):
+        if normalize_text(main_df.iat[header_row, col_idx]) == "日期":
+            date_col_idx = col_idx + 1
+            break
+
+    # 表头样式。
+    for col in range(1, last_result_col + 1):
+        cell = ws.cell(row=1, column=col)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = center
+        cell.border = border
+    ws.row_dimensions[1].height = 32
+
+    # 数据区基础样式：全表实框线。
+    for row in range(2, last_out_row + 1):
+        ws.row_dimensions[row].height = 22
+        for col in range(1, last_result_col + 1):
+            cell = ws.cell(row=row, column=col)
+            cell.font = body_font
+            cell.border = border
+            cell.alignment = center
+
+    # 数字格式与原因列对齐。
+    for offset, (_label, _source, kind) in enumerate(RESULT_LAYOUT):
+        col = result_start_col + offset
+        for row in range(2, last_out_row + 1):
+            cell = ws.cell(row=row, column=col)
+            if kind == "reason":
+                cell.alignment = left_align
+            elif kind == "diff":
+                cell.number_format = diff_fmt
+            else:
+                cell.number_format = "#,##0.00"
+
+    # 差异列定位（原因列跟随对应差异列着色）。
+    diff_col_of: Dict[str, int] = {}
+    for offset, (_label, source, kind) in enumerate(RESULT_LAYOUT):
+        if kind == "diff":
+            diff_col_of[source] = result_start_col + offset
+
+    # 各类支付累和逐行着色（不合并）。
+    for offset, (_label, _source, kind) in enumerate(RESULT_LAYOUT):
+        if kind != "cumulative":
             continue
-        for name in DAILY_MERGE_COLUMNS:
-            col_idx = result_col_map[name]
-            ws.merge_cells(start_row=start_excel_row, start_column=col_idx, end_row=end_excel_row, end_column=col_idx)
-            ws.cell(row=start_excel_row, column=col_idx).alignment = Alignment(horizontal="center", vertical="center")
+        col = result_start_col + offset
+        for row in range(2, last_out_row + 1):
+            cell = ws.cell(row=row, column=col)
+            cell.fill = green
+            cell.font = white_font
 
-    apply_basic_styles(
-        ws,
-        header_excel_row=header_excel_row,
-        last_data_excel_row=last_data_row + 1,
-        result_start_col=result_col_map[RESULT_COLUMNS[0]],
-        result_end_col=result_col_map[RESULT_COLUMNS[-1]],
-    )
+    # 同一日期区块：合并 + 着色。
+    for _d, start_idx, end_idx in date_blocks:
+        start_row = out_row_of.get(start_idx)
+        end_row = out_row_of.get(end_idx)
+        if start_row is None or end_row is None:
+            continue
+
+        merge_cols = [result_start_col + offset for offset, (_l, _s, kind) in enumerate(RESULT_LAYOUT) if kind != "cumulative"]
+        if date_col_idx:
+            merge_cols.append(date_col_idx)
+
+        for col in merge_cols:
+            if end_row > start_row:
+                ws.merge_cells(start_row=start_row, start_column=col, end_row=end_row, end_column=col)
+            cell = ws.cell(row=start_row, column=col)
+            cell.border = border
+            cell.alignment = center
+
+        if date_col_idx:
+            cell = ws.cell(row=start_row, column=date_col_idx)
+            cell.fill = green
+            cell.font = white_font
+
+        for offset, (_label, source, kind) in enumerate(RESULT_LAYOUT):
+            if kind == "cumulative":
+                continue
+            cell = ws.cell(row=start_row, column=result_start_col + offset)
+            if kind in ("total", "stat", "arrival"):
+                cell.fill = green
+                cell.font = white_font
+                continue
+            diff_cell = ws.cell(row=start_row, column=diff_col_of[source])
+            diff_value = diff_cell.value
+            alert = False
+            if isinstance(diff_value, (int, float)) and not isinstance(diff_value, bool):
+                alert = abs(Decimal(str(diff_value))) >= DIFF_ALERT_THRESHOLD
+            cell.fill = red if alert else green
+            cell.font = white_font
+            if kind == "reason":
+                cell.alignment = left_align
+
+    # 列宽。
+    for col_idx in range(1, original_col_count + 1):
+        header_text = normalize_text(main_df.iat[header_row, col_idx - 1])
+        width = ORIGINAL_WIDTH_HINTS.get(header_text, 12)
+        ws.column_dimensions[get_column_letter(col_idx)].width = width
+    for offset, (_label, _source, kind) in enumerate(RESULT_LAYOUT):
+        ws.column_dimensions[get_column_letter(result_start_col + offset)].width = RESULT_WIDTH_BY_KIND.get(kind, 12)
+
+    ws.freeze_panes = "D2"
 
     output = io.BytesIO()
     wb.save(output)
@@ -867,9 +1068,10 @@ def render_app() -> None:
 | **支付方式销售报表（主表）** | 门店管理后台 > 统计报表 > 销售日报-分支付 | 日期、支付方式名称、金额 | 门店每日各支付方式的收款汇总，作为对账主数据源 |
 | **易宝账单** | 账户中心 > 资金账单 > 自助生成资金账单 > 生成汇总资金账单 | 记账日期、业务类型、收入(元)、支出(元)、手续费(元) | 易宝支付渠道的收单、退款、手续费明细 |
 | **美团外卖账单** | 美团外卖\|商家中心 > 财务管理 > 下载专区 > 选择账单 | 账单日期、账单金额 | 美团外卖平台每日结算金额 |
-| **美团团购账单** | 美团经营宝 > 财务管理 > 账单管理 > 每日收益 > 按日期汇总 | 日期、商家应得 | 美团团购平台每日商家应得金额 |
+| **美团团购账单** | 美团经营宝 > 财务管理 > 账单管理 > 每日收益 > 按日期汇总 | 消费时间、商家应得 | 美团团购平台每日商家应得金额 |
 | **淘宝闪购账单** | 淘宝闪购商家版 > 财务管理 > 财务下载 > 账单-汇总 | 账单日期、结算金额 | 淘宝闪购平台每日结算金额 |
-| **抖音团购账单** | 抖音来客后台 > 资金财务 > 财务首页 > 按日期 | 核销日期、商家应得 | 抖音团购平台每日核销后的商家应得金额 |
+| **抖音团购账单** | 抖音来客后台 > 资金财务 > 财务首页 > 按日期 | 核销时间、商家应得 | 抖音团购平台每日核销后的商家应得金额 |
+| **京东外卖账单** | 京东秒送商家后台 > 结算管理 > 结算单下载 | 账期时间、付款金额(元) | 京东外卖平台每日结算金额，T+1结算 |
         """)
 
     with st.expander("处理规则", expanded=False):
@@ -880,12 +1082,15 @@ def render_app() -> None:
 - `各类支付累和`：按支付方式名称，从最早日期自然累计到当前日期，每行显示。
 - `当日易宝支付统计`：`微信支付 + 微信支付(扫) + 支付宝(扫) + 支付宝支付 + 东方资产-挂账 + 富德生命-挂账`。
 - 美团外卖：按 `账单日期` 匹配，取 `账单金额`。
-- 美团团购：按 `日期` 匹配，取 `商家应得`。
-- 抖音团购：按 `核销日期` 匹配，取 `商家应得`。
+- 美团团购：按 `消费时间` 匹配，取 `商家应得`。
+- 抖音团购：按 `核销时间` 匹配，取 `商家应得`。
 - 淘宝闪购：按 `账单日期` 匹配，取 `结算金额`，同一天多行全部合计，负数正常参与。
 - 易宝账单：按 `记账日期` 匹配，`当日易宝到账(含手续费) = 收单收入(元) + 当日手续费(元) - 退款支出(元)`；手续费按 `记账日期` 当日合计。
 - 京东外卖：按 `账期时间` 匹配，取 `付款金额(元)`，T+1结算。
 - 所有外部账单支持多文件上传（同一平台换账号场景），按日期自动归集求和。
+- 输出按平台分组：`应到`（当日应到金额，按账期/核销/消费日对齐 POS 销售日，与 T+1/T+3 结算周期无关）→ `差异` → `差异原因`。
+- `差异 = POS 当日金额 - 当日应到金额`；正数 = POS 多记（团购多为未核销券），负数 = POS 少记（外卖多为订单未在 POS 记账）。
+- 差异绝对值 < 3 元视为正常扣费波动，标绿且不写原因；≥ 3 元标红并给出原因。
 - 外部账单未上传或某天无数据时，对应到账金额按 `0.00` 计算。
 - `当日易宝支付到账差异 = 当日易宝支付统计 - 当日易宝到账(含手续费)`；其他差异 = 主表对应支付方式当日金额 - 外部到账金额。
             """
